@@ -369,7 +369,14 @@ class MainWindow(QMainWindow):
         brightness_layout.addWidget(self.brightness_original_preview, 1)
         brightness_layout.addWidget(self.brightness_max_preview, 1)
         preview_layout.addWidget(brightness_group, 2)
-        splitter.addWidget(preview_panel)
+
+        preview_scroll = QScrollArea()
+        preview_scroll.setWidgetResizable(True)
+        preview_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        preview_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        preview_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        preview_scroll.setWidget(preview_panel)
+        splitter.addWidget(preview_scroll)
         splitter.setSizes([480, 850])
         root.addWidget(splitter, 1)
 

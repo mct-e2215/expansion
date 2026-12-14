@@ -388,7 +388,31 @@ def segment_boxes_grabcut(image: np.ndarray, boxes: tuple[YoloBox, ...], iterati
     """Estimate per-box object masks with GrabCut; use the original rectangle if uncertain."""
     height, width = image.shape[:2]
     results: list[np.ndarray] = []
-    for box in boxes:
+    reliable: list[bool] = []
+    box_bounds = [
+        (
+            max(0.0, (box.x_center - box.width / 2.0) * width),
+            max(0.0, (box.y_center - box.height / 2.0) * height),
+            min(float(width), (box.x_center + box.width / 2.0) * width),
+            min(float(height), (box.y_center + box.height / 2.0) * height),
+        )
+        for box in boxes
+    ]
+    box_areas = [max(0.0, right - left) * max(0.0, bottom - top) for left, top, right, bottom in box_bounds]
+    overlap_neighbors = [set() for _ in boxes]
+    for first in range(len(boxes)):
+        left, top, right, bottom = box_bounds[first]
+        for second in range(first + 1, len(boxes)):
+            other_left, other_top, other_right, other_bottom = box_bounds[second]
+            overlap_width = max(0.0, min(right, other_right) - max(left, other_left))
+            overlap_height = max(0.0, min(bottom, other_bottom) - max(top, other_top))
+            overlap_area = overlap_width * overlap_height
+            smaller_area = min(box_areas[first], box_areas[second])
+            if smaller_area > 0 and overlap_area / smaller_area >= 0.1:
+                overlap_neighbors[first].add(second)
+                overlap_neighbors[second].add(first)
+
+    for box_index, box in enumerate(boxes):
         left = max(0, int(math.floor((box.x_center - box.width / 2.0) * width)))
         right = min(width, int(math.ceil((box.x_center + box.width / 2.0) * width)))
         top = max(0, int(math.floor((box.y_center - box.height / 2.0) * height)))
@@ -398,6 +422,7 @@ def segment_boxes_grabcut(image: np.ndarray, boxes: tuple[YoloBox, ...], iterati
         fallback[top:bottom, left:right] = 255
         if box_width < 8 or box_height < 8:
             results.append(fallback)
+            reliable.append(False)
             continue
 
         margin = max(5, int(round(max(box_width, box_height) * 0.12)))
@@ -425,6 +450,7 @@ def segment_boxes_grabcut(image: np.ndarray, boxes: tuple[YoloBox, ...], iterati
             )
         except cv2.error:
             results.append(fallback)
+            reliable.append(False)
             continue
 
         foreground = np.isin(gc_mask, (cv2.GC_FGD, cv2.GC_PR_FGD)).astype(np.uint8)
@@ -435,24 +461,93 @@ def segment_boxes_grabcut(image: np.ndarray, boxes: tuple[YoloBox, ...], iterati
         component_count, component_labels, stats, _ = cv2.connectedComponentsWithStats(foreground, 8)
         if component_count <= 1:
             results.append(fallback)
+            reliable.append(False)
             continue
+        clean = np.zeros_like(foreground)
         largest_area = int(stats[1:, cv2.CC_STAT_AREA].max())
         minimum_area = max(4, int(largest_area * 0.005))
-        clean = np.zeros_like(foreground)
         for component_id in range(1, component_count):
             if int(stats[component_id, cv2.CC_STAT_AREA]) >= minimum_area:
                 clean[component_labels == component_id] = 1
         area = int(clean.sum())
         if area < box_width * box_height * 0.02 or area > box_width * box_height * 0.98:
             results.append(fallback)
+            reliable.append(False)
             continue
         ys, xs = np.nonzero(clean)
         if len(xs) == 0:
             results.append(fallback)
+            reliable.append(False)
             continue
         full_mask = np.zeros((height, width), dtype=np.uint8)
         full_mask[crop_top:crop_bottom, crop_left:crop_right] = clean * 255
         results.append(full_mask)
+        reliable.append(True)
+
+    # When YOLO boxes overlap, independent GrabCut runs can include the same
+    # touching objects. Use foreground pixels from each box's non-overlapping
+    # area as watershed seeds, so each instance starts from pixels uniquely
+    # associated with its annotation.
+    pending = {index for index, neighbors in enumerate(overlap_neighbors) if neighbors}
+    while pending:
+        first = pending.pop()
+        group = {first}
+        frontier = [first]
+        while frontier:
+            current = frontier.pop()
+            for neighbor in overlap_neighbors[current] & pending:
+                pending.remove(neighbor)
+                group.add(neighbor)
+                frontier.append(neighbor)
+        if len(group) < 2 or not all(reliable[index] for index in group):
+            continue
+
+        group_indices = sorted(group)
+        foreground_union = np.zeros((height, width), dtype=np.uint8)
+        for index in group_indices:
+            cv2.bitwise_or(foreground_union, results[index], dst=foreground_union)
+        if not np.any(foreground_union):
+            continue
+
+        markers = np.ones((height, width), dtype=np.int32)
+        markers[foreground_union > 0] = 0
+        seeded_indices: list[int] = []
+        seed_masks: dict[int, np.ndarray] = {}
+        for index in group_indices:
+            left, top, right, bottom = box_bounds[index]
+            region = np.zeros((height, width), dtype=bool)
+            region[int(top):int(np.ceil(bottom)), int(left):int(np.ceil(right))] = True
+            other_regions = np.zeros((height, width), dtype=bool)
+            for other_index in group_indices:
+                if other_index == index:
+                    continue
+                other_left, other_top, other_right, other_bottom = box_bounds[other_index]
+                other_regions[int(other_top):int(np.ceil(other_bottom)), int(other_left):int(np.ceil(other_right))] = True
+            seed_pixels = (results[index] > 0) & region & ~other_regions
+            if int(seed_pixels.sum()) < max(16, int(box_areas[index] * 0.001)):
+                center = (int(round(boxes[index].x_center * width)), int(round(boxes[index].y_center * height)))
+                radius = (max(1, int(round((right - left) * 0.12))), max(1, int(round((bottom - top) * 0.12))))
+                seed = np.zeros((height, width), dtype=np.uint8)
+                cv2.ellipse(seed, center, radius, 0, 0, 360, 255, thickness=-1)
+                seed_pixels = (seed > 0) & (foreground_union > 0) & (markers == 0)
+            if not np.any(seed_pixels):
+                continue
+            markers[seed_pixels] = index + 2
+            seeded_indices.append(index)
+            seed_masks[index] = seed_pixels
+        if len(seeded_indices) < 2:
+            continue
+
+        try:
+            watershed_markers = cv2.watershed(image, markers)
+        except cv2.error:
+            continue
+        for index in seeded_indices:
+            instance = (watershed_markers == index + 2) & (foreground_union > 0)
+            instance |= seed_masks[index]
+            if int(instance.sum()) >= max(4, int(box_areas[index] * 0.02)):
+                results[index] = instance.astype(np.uint8) * 255
+
     return tuple(results)
 
 
