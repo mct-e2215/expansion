@@ -40,7 +40,7 @@ class InputError(ValueError):
 
 
 class CandidateRejected(ValueError):
-    """A sampled transform would crop at least one annotated object."""
+    """A sampled transform would move an annotated object fully out of frame."""
 
 
 @dataclass(frozen=True)
@@ -297,7 +297,7 @@ def transform_boxes(
     width: int = CANVAS_SIZE,
     height: int = CANVAS_SIZE,
 ) -> tuple[YoloBox, ...]:
-    """Transform all four box corners; reject the whole set if any box is cropped."""
+    """Transform all four box corners and clip their visible bounds to the canvas."""
     transformed: list[YoloBox] = []
     homogeneous = np.vstack((matrix, np.array([0.0, 0.0, 1.0])))
     for box in boxes:
@@ -325,12 +325,13 @@ def transform_boxes(
             right = float(width)
         if abs(bottom - height) <= epsilon:
             bottom = float(height)
-        if left < 0.0 or top < 0.0 or right > width or bottom > height:
-            raise CandidateRejected(
-                f"class {box.class_id} のボックスが画像外にはみ出します。別の変換を試します。"
-            )
+        # Keep partially visible objects and label only the portion still in frame.
+        left = max(0.0, left)
+        top = max(0.0, top)
+        right = min(float(width), right)
+        bottom = min(float(height), bottom)
         if right <= left or bottom <= top:
-            raise CandidateRejected(f"class {box.class_id} のボックスが空になりました。")
+            raise CandidateRejected(f"class {box.class_id} の対象が画像外に出ます。別の変換を試します。")
         transformed.append(
             YoloBox(
                 box.class_id,
@@ -566,7 +567,7 @@ def apply_plan(
     geometry_changed = "rotate" in plan.operations or plan.hflip or plan.vflip or plan.shrink_scale < 1.0
     if geometry_changed:
         matrix = affine_for_plan(plan, width, height)
-        # Validate the tight source boxes before warping; this rejects any cropped object.
+        # Retry only when an object would be completely outside the output canvas.
         transform_boxes(starting_boxes, matrix, width, height)
         output = cv2.warpAffine(
             image,
@@ -618,9 +619,21 @@ def create_candidate(
 
 
 def boxes_to_text(boxes: tuple[YoloBox, ...]) -> str:
+    scale = 100_000_000
+
+    def safe_axis(center: float, size: float) -> tuple[float, float]:
+        center_units = min(scale - 1, max(1, round(center * scale)))
+        size_units = max(1, round(size * scale))
+        max_size_units = 2 * min(center_units, scale - center_units)
+        # Leave one serialized unit of room so decimal rounding cannot put an edge outside.
+        size_units = min(size_units, max(1, max_size_units - 1))
+        return center_units / scale, size_units / scale
+
     return "".join(
-        f"{box.class_id} {box.x_center:.8f} {box.y_center:.8f} {box.width:.8f} {box.height:.8f}\n"
+        f"{box.class_id} {x_center:.8f} {y_center:.8f} {width:.8f} {height:.8f}\n"
         for box in boxes
+        for x_center, width in (safe_axis(box.x_center, box.width),)
+        for y_center, height in (safe_axis(box.y_center, box.height),)
     )
 
 
