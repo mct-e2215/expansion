@@ -201,7 +201,7 @@ class MainWindow(QMainWindow):
 
         title = QLabel("YOLO 学習画像データ拡張")
         title.setObjectName("appTitle")
-        subtitle = QLabel("画像とYOLOラベルを同じ変換で拡張します。切れるボックスがある候補は自動で再生成します。")
+        subtitle = QLabel("画像とYOLOラベルを同じ変換で拡張します。はみ出た枠は画像内に補正し、対象が完全に画面外へ出る候補は再生成します。")
         subtitle.setObjectName("appSubtitle")
         root.addWidget(title)
         root.addWidget(subtitle)
