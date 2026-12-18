@@ -76,11 +76,16 @@ class GeometryTests(unittest.TestCase):
         self.assertAlmostEqual(result.width, 0.2)
         self.assertAlmostEqual(result.height, 0.1)
 
-    def test_out_of_frame_box_rejects_entire_candidate_instead_of_clamping(self) -> None:
+    def test_partially_out_of_frame_box_is_clipped_to_visible_area(self) -> None:
         boxes = (YoloBox(0, 0.04, 0.15, 0.06, 0.1), YoloBox(7, 0.5, 0.5, 0.1, 0.1))
-        plan = TransformPlan(("rotate",), angle=30.0)
+        matrix = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, -100.0]])
+        result = transform_boxes(boxes, matrix)
+        self.assertEqual([box.class_id for box in result], [0, 7])
+        self.assertAlmostEqual(result[0].y_center - result[0].height / 2.0, 0.0)
+        self.assertGreater(result[0].height, 0.0)
+        completely_outside = np.array([[1.0, 0.0, 700.0], [0.0, 1.0, 0.0]])
         with self.assertRaises(CandidateRejected):
-            transform_boxes(boxes, affine_for_plan(plan))
+            transform_boxes((boxes[1],), completely_outside)
 
     def test_photometric_changes_leave_all_boxes_identical(self) -> None:
         image = np.full((640, 640, 3), 100, dtype=np.uint8)
@@ -210,7 +215,7 @@ class GeneratorTests(unittest.TestCase):
             self.assertIsNotNone(decoded)
             self.assertEqual(decoded.shape, (640, 640, 3))
 
-    def test_retry_limit_skips_a_cropped_sample(self) -> None:
+    def test_partially_cropped_sample_is_generated_with_clipped_box(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             images, labels = self._make_input(root)
@@ -223,10 +228,19 @@ class GeneratorTests(unittest.TestCase):
                 seed=72, max_retries=2,
             )
             report = ImageGenerator(config, on_log=log.append).run()
-            self.assertEqual(report["generated"], 0)
-            self.assertEqual(report["skipped_outputs"], 1)
-            self.assertEqual(len(list((root / "out" / "images").glob("*.jpg"))), 0)
-            self.assertTrue(any("2回試行後" in entry for entry in log))
+            self.assertEqual(report["generated"], 1)
+            self.assertEqual(report["skipped_outputs"], 0)
+            image_files = list((root / "out" / "images").glob("*.jpg"))
+            self.assertEqual(len(image_files), 1)
+            boxes = parse_yolo_labels(root / "out" / "labels" / f"{image_files[0].stem}.txt")
+            self.assertEqual(len(boxes), 1)
+            box = boxes[0]
+            self.assertTrue(
+                np.isclose(box.x_center - box.width / 2.0, 0.0)
+                or np.isclose(box.y_center - box.height / 2.0, 0.0)
+                or np.isclose(box.x_center + box.width / 2.0, 1.0)
+                or np.isclose(box.y_center + box.height / 2.0, 1.0)
+            )
 
 
 if __name__ == "__main__":
